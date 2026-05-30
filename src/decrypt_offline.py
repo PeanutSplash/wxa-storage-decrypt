@@ -5,7 +5,7 @@
     （去掉 "wx" 前缀后，取下标为偶数的字符）
 
 流程：
-    1. 扫描 ~/Library/Containers/com.tencent.xinWeChat/.../applet/local/ 下
+    1. 扫描 <微信 radium>/users/*/applet/local/ 下
        所有 wxXXXXXXXXXXXXXXXX 目录
     2. 对每个 wxid 推导 cryptKey
     3. 使用 cryptKey 解密 usrmmkvstorage0/<wxid>
@@ -26,14 +26,16 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=os.path.join(os.path.dirname(_HERE), "out"),
                     help="输出目录")
-    ap.add_argument("--storage-root", default=dm.DEFAULT_STORAGE_ROOT,
-                    help="微信 users/ 目录")
+    ap.add_argument("--storage-root",
+                    help="微信 radium 或 users 目录；默认按当前系统自动查找")
     ap.add_argument("--wxid", help="仅解密指定 wxid")
     args = ap.parse_args()
 
     user_locals = dm.find_user_roots(args.storage_root)
     if not user_locals:
-        print(f"[!] 在 {args.storage_root} 下未找到 applet/local 目录")
+        print("[!] 未找到 applet/local 目录。已尝试：")
+        for root in dm.storage_roots_for(args.storage_root):
+            print(f"    {root}")
         sys.exit(1)
 
     os.makedirs(args.out, exist_ok=True)
@@ -41,7 +43,7 @@ def main():
     keys_dump = {}
 
     for user_local in user_locals:
-        user_hash = user_local.rsplit("/applet/local", 1)[0].rsplit("/", 1)[-1]
+        user_hash = dm.user_hash_from_local(user_local)
         wxids = dm.list_wxids(user_local)
         if args.wxid:
             wxids = [w for w in wxids if w == args.wxid]

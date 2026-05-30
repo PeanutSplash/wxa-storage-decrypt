@@ -4,15 +4,15 @@
 执行流程：
 
   1. 先执行「快速方法」：全程仅读取磁盘文件，不重启微信，不需要密码，数秒内完成。
-  2. 若存在无法解密的小程序，提示用户确认后再执行「进阶方法」
-     （需要管理员密码，会重启一次微信）。
+  2. macOS 若存在无法解密的小程序，提示用户确认后再执行「进阶方法」
+     （需要管理员密码，会重启一次微信）。Windows / Linux 仅执行快速方法。
 
 用法：
     python3 src/decrypt.py                 # 完整流程
     python3 src/decrypt.py --offline-only  # 仅执行快速方法
     python3 src/decrypt.py --yes           # 无法解密时跳过确认，直接执行进阶方法
 """
-import os, sys, json, argparse, subprocess, time
+import os, sys, json, argparse, subprocess, time, platform
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT = os.path.dirname(_HERE)
@@ -34,15 +34,22 @@ def short(wxid: str) -> str:
 
 
 # ---------- 快速方法：纯离线 ----------
-def run_offline(only_wxids=None):
+def print_storage_root_hint(storage_root=None):
+    print("  已尝试以下目录：")
+    for root in dm.storage_roots_for(storage_root):
+        print(f"    {root}")
+
+
+def run_offline(only_wxids=None, storage_root=None):
     """扫描所有账号和小程序，对能解密的条目完成解密并写入磁盘。
 
     返回 records: [{user, wxid, status, keys}]，status ∈ ok/empty/failed
     """
-    user_locals = dm.find_user_roots(dm.DEFAULT_STORAGE_ROOT)
+    user_locals = dm.find_user_roots(storage_root)
     if not user_locals:
         print("✗ 未找到微信小程序的本地数据。")
         print("  （请确认已登录微信并至少打开过一个小程序）")
+        print_storage_root_hint(storage_root)
         return []
 
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -51,7 +58,7 @@ def run_offline(only_wxids=None):
 
     n_accounts = 0
     for user_local in user_locals:
-        user_hash = user_local.rsplit("/applet/local", 1)[0].rsplit("/", 1)[-1]
+        user_hash = dm.user_hash_from_local(user_local)
         wxids = dm.list_wxids(user_local)
         if only_wxids is not None:
             wxids = [w for w in wxids if w in only_wxids]
@@ -156,7 +163,12 @@ def find_appex_pid():
     return pids[0] if pids else None
 
 
-def run_advanced(failed, idle_timeout):
+def run_advanced(failed, idle_timeout, storage_root=None):
+    if platform.system() != "Darwin":
+        print("\n⚠️  进阶方法目前仅支持 macOS。")
+        print("   Windows/Linux 已支持快速离线解密；如仍有失败项，请在 macOS 上使用进阶方法，")
+        print("   或手动提供 keys.json 后运行 src/decrypt_mmkv.py。")
+        return
     if not resign_wechat():
         return
     print()
@@ -192,6 +204,8 @@ def run_advanced(failed, idle_timeout):
     env = dict(os.environ)
     env["WXA_OUT_DIR"] = OUT_DIR
     env["WXA_IDLE_TIMEOUT"] = str(idle_timeout)
+    if storage_root:
+        env["WXA_STORAGE_ROOT"] = storage_root
     subprocess.run([
         "sudo", "-E", "lldb", "-p", pid, "-b",
         "-o", f"command script import {DUMPER}",
@@ -209,10 +223,12 @@ def main():
                     help="解密失败时跳过确认，直接执行进阶方法")
     ap.add_argument("--idle-timeout", type=int, default=30,
                     help="进阶方法中，多少秒无新动作后自动退出（默认 30）")
+    ap.add_argument("--storage-root",
+                    help="微信 radium 或 users 目录；默认按当前系统自动查找")
     args = ap.parse_args()
 
     print("🔍 正在扫描微信小程序本地数据…")
-    out = run_offline()
+    out = run_offline(storage_root=args.storage_root)
     if not out:
         sys.exit(1)
     records, n_accounts = out
@@ -228,11 +244,17 @@ def main():
         print("（--offline-only：剩余无法解密的条目已跳过）")
         return
 
+    if platform.system() != "Darwin":
+        print("\n⚠️  当前系统不支持「进阶方法」（重签 + lldb 仅适用于 macOS）。")
+        print("   Windows/Linux 的快速离线路径已支持；剩余失败项需要手动提供 keys.json 后")
+        print("   运行 src/decrypt_mmkv.py，或在 macOS 上使用完整流程捕获密钥。")
+        return
+
     if not explain_and_confirm(failed, args.yes):
         print("\n已取消进阶方法。如需继续，请再次执行 make run。")
         return
 
-    run_advanced(failed, args.idle_timeout)
+    run_advanced(failed, args.idle_timeout, args.storage_root)
 
     # 进阶方法中 mmkv_dumper 已使用真实密钥完成解密并写入磁盘。
     # 此处仅检查输出文件，确认各条目是否已成功解密。

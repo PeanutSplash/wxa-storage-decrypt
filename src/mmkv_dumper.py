@@ -78,13 +78,13 @@ def _flush_keys():
 def _decrypt_one(wxid, crypt_key):
     """解密 usrmmkvstorage0 业务数据，写入 out/<user>/<wxid>.json。"""
     try:
-        user_locals = decrypt_mmkv.find_user_roots(decrypt_mmkv.DEFAULT_STORAGE_ROOT)
+        user_locals = decrypt_mmkv.find_user_roots(os.environ.get("WXA_STORAGE_ROOT"))
     except Exception as e:
         print(f"    ! 无法定位 storage 根目录: {e}")
         return
     n_ok, n_err = 0, 0
     for user_local in user_locals:
-        user_hash = user_local.rsplit("/applet/local", 1)[0].rsplit("/", 1)[-1]
+        user_hash = decrypt_mmkv.user_hash_from_local(user_local)
         sdir = decrypt_mmkv.storage_dir_for(user_local, wxid)
         if not os.path.exists(os.path.join(sdir, wxid)):
             continue

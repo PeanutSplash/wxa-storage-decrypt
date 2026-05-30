@@ -1,17 +1,25 @@
 # 微信小程序 Storage 解密器
 
-> 从运行中的微信进程提取 cryptKey，离线解密任意小程序的 `wx.setStorage` 数据（macOS）
+> 跨平台离线解密微信小程序 `wx.setStorage` 数据；macOS 额外支持从运行中的微信进程捕获 cryptKey
 
 每个小程序通过 `wx.setStorage` 写入本地的数据，被微信以加密 MMKV 的形式存储在
-`~/Library/Containers/com.tencent.xinWeChat/.../applet/local/<wxid>/usrmmkvstorage0/`
-下。加密用的 cryptKey 不持久化到磁盘，仅存在于运行时进程内存中。本工具负责
-提取该密钥并完成解密。
+`<微信 radium>/users/<user_hash>/applet/local/<wxid>/usrmmkvstorage0/` 下。
+多数情况下 cryptKey 可由 wxid 直接推导；无法推导时，macOS 可使用进阶方法从运行时进程捕获密钥。
+
+默认会按当前系统扫描以下目录：
+
+| 系统 | 默认 users 目录 |
+|---|---|
+| macOS | `~/Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/users` |
+| Windows | `%APPDATA%\Tencent\xwechat\radium\users` |
+| Linux | `~/.xwechat/radium/users` |
 
 | 能力 | 说明 |
 |---|---|
-| ⚡ **一条命令** | 执行 `make run`，优先尝试快速解密；无法解密时提示确认后再启用进阶方法 |
+| ⚡ **一条命令** | 执行 `make run`，优先尝试快速解密；macOS 无法解密时提示确认后再启用进阶方法 |
 | 🚀 默认不操作微信进程 | 多数情况下 cryptKey 可直接由 wxid 推导，全程仅读取磁盘文件 |
-| 🙋 按需提示 | 仅在快速方法失败时，才请求确认是否启用「进阶方法」（重签 + 实时抓取密钥）|
+| 🖥️ 跨平台路径 | 自动识别 macOS / Windows / Linux 的微信 4.x radium 数据目录 |
+| 🙋 按需提示 | 仅在 macOS 快速方法失败时，才请求确认是否启用「进阶方法」（重签 + 实时抓取密钥）|
 | 👥 多账号 | 自动识别同机器多个微信账号，输出按账号分目录 |
 | 🔄 历史折叠 | 同一键多次写入时，仅保留最新值 |
 | 📦 自动解包 | 自动拆除微信存储时附加的 JSON 包装层，还原原始值 |
@@ -19,6 +27,8 @@
 ---
 
 ## 快速开始
+
+macOS / Linux：
 
 ```bash
 # 1. 首次使用，先安装依赖
@@ -28,16 +38,40 @@ make setup
 make run
 ```
 
+Windows：
+
+```powershell
+# 1. 首次使用，先安装依赖
+python -m pip install -r requirements.txt
+
+# 2. 执行离线解密
+python src\decrypt.py --offline-only
+```
+
 `make run` 的执行流程：
 
 1. **快速方法**：扫描本机所有小程序数据，对每个 wxid 推导 cryptKey 并尝试解密。
    此步骤不重启微信、不需要密码，数秒内完成。结果写入 `out/`。
-2. 若存在无法解密的小程序，工具将**暂停并提示确认**，
+2. macOS 若存在无法解密的小程序，工具将**暂停并提示确认**，
    用户同意后才会启用**进阶方法**（需要管理员密码，会重启一次微信）。
+   Windows / Linux 会停在快速方法结果处，不执行进程 attach。
 
 绝大多数情况下，第 1 步即可完成全部解密，无需操作微信进程。
 
 > 若需完全跳过进阶方法提示：使用 `make offline`，仅执行快速方法，无法解密的条目直接跳过。
+
+如果微信数据目录被改过，可以手动指定 radium 根目录或 users 目录：
+
+```bash
+make offline STORAGE_ROOT="$HOME/.xwechat/radium"
+python3 src/decrypt.py --offline-only --storage-root ~/.xwechat/radium
+```
+
+Windows 示例：
+
+```powershell
+python src\decrypt.py --offline-only --storage-root "$env:APPDATA\Tencent\xwechat\radium"
+```
 
 <details>
 <summary>恢复 WeChat 的官方签名</summary>
@@ -58,9 +92,14 @@ make run
 
 **Q：何时会用到「进阶方法」（重签 + lldb）？**
 
-A：仅当快速方法无法解密某个小程序时。快速方法基于一条经验规律从 wxid 直接推导
+A：仅当 macOS 快速方法无法解密某个小程序时。快速方法基于一条经验规律从 wxid 直接推导
 cryptKey，该规律可能随微信版本变化。命中时（实测覆盖大多数情况）无需操作微信；
 未命中时工具会暂停提示，确认后才执行进阶方法。
+
+**Q：Windows / Linux 支持到什么程度？**
+
+A：支持扫描默认数据目录、离线推导 cryptKey、解密 `usrmmkvstorage0` 并输出 JSON。
+进阶方法里的重签、Mach-O 偏移定位和 LLDB attach 目前仅适配 macOS。
 
 **Q：为什么进阶方法需要重签 WeChat？**
 
@@ -95,11 +134,11 @@ MMKV 内部执行 `memset(m_key, 0, 16); memcpy(m_key, key, min(len, 16))`，
 
 ### 环境要求
 
-- macOS（Apple Silicon / Intel 均可，脚本默认按 arm64 分析）
-- 微信 4.x（`/Applications/WeChat.app`）
+- 快速方法：macOS / Windows / Linux，微信 4.x radium 数据目录
 - Python 3.10+
-- sudo 权限
-- Xcode Command Line Tools（`xcode-select --install`，提供 `lldb` / `codesign` / `lipo` / `otool`）
+- 进阶方法：macOS（Apple Silicon / Intel 均可，脚本默认按 arm64 分析）
+- 进阶方法：微信 4.x（`/Applications/WeChat.app`）、sudo 权限
+- 进阶方法：Xcode Command Line Tools（`xcode-select --install`，提供 `lldb` / `codesign` / `lipo` / `otool`）
 
 ### 工具执行流程
 
@@ -116,7 +155,7 @@ MMKV 内部执行 `memset(m_key, 0, 16); memcpy(m_key, key, min(len, 16))`，
 解出 0 项但密文有实际内容，则判定为「失败」（通常意味着当前微信版本的推导规律不同）。
 若无「失败」条目，流程到此结束。
 
-**阶段二：进阶方法（仅在存在「失败」条目且用户确认后执行）**
+**阶段二：进阶方法（仅 macOS，在存在「失败」条目且用户确认后执行）**
 
 重签微信，等价于：
 

@@ -2,23 +2,72 @@
 
 输入：
   - keys.json: {wxid: cryptKey}，由 mmkv_dumper.py 在 lldb 中捕获
-  - storage 目录: ~/Library/Containers/.../applet/local/<wxid>/usrmmkvstorage0/
+  - storage 目录: <微信 radium>/users/<user>/applet/local/<wxid>/usrmmkvstorage0/
 
 输出：
   - out/<wxid>.json: 每个小程序的 KV 明文（同一键多次写入时仅保留最新值）
 
 用法：
-  python3 decrypt_mmkv.py [--keys keys.json] [--out out/] [--storage <dir>]
+  python3 decrypt_mmkv.py [--keys keys.json] [--out out/] [--storage-root <dir>]
 """
-import os, sys, json, struct, argparse, glob
+import os, sys, json, struct, argparse, glob, platform
+from pathlib import Path
 from typing import Optional, Dict, Any, Tuple, List
 
 from Crypto.Cipher import AES
 
-DEFAULT_STORAGE_ROOT = os.path.expanduser(
+MACOS_STORAGE_ROOT = os.path.expanduser(
     "~/Library/Containers/com.tencent.xinWeChat/Data/Documents/"
     "app_data/radium/users"
 )
+WINDOWS_STORAGE_ROOT = os.path.join(
+    os.environ.get("APPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Roaming")),
+    "Tencent", "xwechat", "radium", "users",
+)
+LINUX_STORAGE_ROOT = os.path.expanduser("~/.xwechat/radium/users")
+
+
+def _split_env_paths(value: str) -> List[str]:
+    return [p for p in value.split(os.pathsep) if p]
+
+
+def normalize_storage_root(path: str) -> str:
+    """接受 users 目录或 radium 根目录，统一返回 users 目录。"""
+    root = os.path.abspath(os.path.expandvars(os.path.expanduser(path)))
+    if os.path.basename(root).lower() == "radium":
+        return os.path.join(root, "users")
+    return root
+
+
+def storage_root_candidates() -> List[str]:
+    """返回当前平台上可能的微信小程序 users 目录，按优先级排序。"""
+    raw = []
+    env_root = os.environ.get("WXA_STORAGE_ROOT")
+    if env_root:
+        raw.extend(_split_env_paths(env_root))
+
+    system = platform.system()
+    if system == "Darwin":
+        raw.append(MACOS_STORAGE_ROOT)
+    elif system == "Windows":
+        raw.append(WINDOWS_STORAGE_ROOT)
+    elif system == "Linux":
+        raw.append(LINUX_STORAGE_ROOT)
+    else:
+        raw.extend([MACOS_STORAGE_ROOT, WINDOWS_STORAGE_ROOT, LINUX_STORAGE_ROOT])
+
+    out = []
+    seen = set()
+    for item in raw:
+        root = normalize_storage_root(item)
+        key = os.path.normcase(os.path.normpath(root))
+        if key not in seen:
+            seen.add(key)
+            out.append(root)
+    return out
+
+
+DEFAULT_STORAGE_ROOT = storage_root_candidates()[0]
 
 
 # ---------- MMKV 文件元数据 ----------
@@ -183,8 +232,45 @@ def decrypt_one(storage_dir: str, wxid: str, crypt_key: bytes) -> Dict[str, Any]
 
 
 # ---------- 目录发现 ----------
-def find_user_roots(storage_root: str) -> List[str]:
-    return sorted(glob.glob(os.path.join(storage_root, "*", "applet", "local")))
+def _is_user_local(path: str) -> bool:
+    p = Path(path)
+    return p.name.lower() == "local" and p.parent.name.lower() == "applet"
+
+
+def storage_roots_for(storage_root: Optional[str] = None) -> List[str]:
+    if storage_root:
+        return [normalize_storage_root(storage_root)]
+    return storage_root_candidates()
+
+
+def find_user_roots(storage_root: Optional[str] = None) -> List[str]:
+    """查找所有账号的 applet/local 目录。
+
+    storage_root 可传入微信 radium 目录、users 目录，或某个账号的 applet/local 目录。
+    """
+    found = []
+    seen = set()
+    for root in storage_roots_for(storage_root):
+        root = os.path.normpath(root)
+        candidates = [root] if _is_user_local(root) else glob.glob(
+            os.path.join(root, "*", "applet", "local")
+        )
+        for p in candidates:
+            if not os.path.isdir(p):
+                continue
+            key = os.path.normcase(os.path.abspath(p))
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(os.path.normpath(p))
+    return sorted(found)
+
+
+def user_hash_from_local(user_local: str) -> str:
+    p = Path(user_local)
+    if _is_user_local(user_local):
+        return p.parent.parent.name
+    return p.name
 
 
 def list_wxids(user_local: str) -> List[str]:
@@ -244,8 +330,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--keys", default="out/keys.json", help="由 LLDB 捕获的 keys.json")
     ap.add_argument("--out", default="out", help="输出目录")
-    ap.add_argument("--storage-root", default=DEFAULT_STORAGE_ROOT,
-                    help="微信 users/ 目录")
+    ap.add_argument("--storage-root",
+                    help="微信 radium 或 users 目录；默认按当前系统自动查找")
     ap.add_argument("--wxid", help="仅解密指定 wxid（调试用）")
     args = ap.parse_args()
 
@@ -258,13 +344,15 @@ def main():
 
     user_locals = find_user_roots(args.storage_root)
     if not user_locals:
-        print(f"[!] 在 {args.storage_root} 下未找到 applet/local 目录", file=sys.stderr)
+        print("[!] 未找到 applet/local 目录。已尝试：", file=sys.stderr)
+        for root in storage_roots_for(args.storage_root):
+            print(f"    {root}", file=sys.stderr)
         sys.exit(1)
 
     os.makedirs(args.out, exist_ok=True)
     summary = []
     for user_local in user_locals:
-        user_hash = user_local.rsplit("/applet/local", 1)[0].rsplit("/", 1)[-1]
+        user_hash = user_hash_from_local(user_local)
         on_disk = set(list_wxids(user_local))
         wanted = on_disk & set(keys.keys())
         if args.wxid:
